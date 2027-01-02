@@ -1,5 +1,27 @@
+import jwt from 'jsonwebtoken';
+import { OAuth2Client } from 'google-auth-library';
 import authService from '../services/auth.service.js';
 import { evidenceLink } from '../services/verificationStorage.service.js';
+
+function isAllowedAppRedirect(uri) {
+  if (typeof uri !== 'string' || !uri.trim()) return false;
+  return /^(exp:\/\/|exps:\/\/|unimart:\/\/|http:\/\/localhost(:\d+)?\/|https:\/\/)/i.test(uri.trim());
+}
+
+function appendQueryParams(baseUri, params) {
+  const sep = baseUri.includes('?') ? '&' : '?';
+  const qs = Object.entries(params)
+    .filter(([, v]) => v !== undefined && v !== null)
+    .map(([k, v]) => `${encodeURIComponent(k)}=${encodeURIComponent(String(v))}`)
+    .join('&');
+  return qs ? `${baseUri}${sep}${qs}` : baseUri;
+}
+
+function getGoogleCallbackUrl(req) {
+  const base =
+    (process.env.BACKEND_PUBLIC_URL || `${req.protocol}://${req.get('host')}`).replace(/\/+$/, '');
+  return `${base}/api/auth/google/callback`;
+}
 
 class AuthController {
   async verificationDocument(req, res) {
@@ -74,6 +96,111 @@ class AuthController {
         status: 'error',
         message: error.message || 'Internal server error during Google Sign-In',
       });
+    }
+  }
+
+  /**
+   * Start Google OAuth 2.0 Authorization Code flow (works cleanly with Expo Go via HTTPS callback)
+   * GET /api/auth/google/start?redirect_uri=...&role=...&providerType=...
+   */
+  async googleAuthStart(req, res) {
+    try {
+      const clientId = process.env.GOOGLE_CLIENT_ID;
+      const clientSecret = process.env.GOOGLE_CLIENT_SECRET;
+      if (!clientId || !clientSecret) {
+        return res.status(500).send('Google OAuth is not fully configured on the server.');
+      }
+
+      const redirectUri = typeof req.query.redirect_uri === 'string' ? req.query.redirect_uri.trim() : '';
+      if (!isAllowedAppRedirect(redirectUri)) {
+        return res.status(400).send('Invalid redirect_uri parameter.');
+      }
+
+      const role = typeof req.query.role === 'string' ? req.query.role : 'USER';
+      const providerType = typeof req.query.providerType === 'string' ? req.query.providerType : null;
+
+      const jwtSecret = process.env.JWT_SECRET || 'unimart_default_jwt_secret';
+      const state = jwt.sign({ redirectUri, role, providerType }, jwtSecret, { expiresIn: '10m' });
+
+      const callbackUrl = getGoogleCallbackUrl(req);
+      const oauthClient = new OAuth2Client(clientId, clientSecret, callbackUrl);
+      const authUrl = oauthClient.generateAuthUrl({
+        access_type: 'online',
+        scope: ['openid', 'email', 'profile'],
+        prompt: 'select_account',
+        state,
+      });
+
+      return res.redirect(authUrl);
+    } catch (error) {
+      return res.status(500).send(error.message || 'Failed to start Google Sign-In.');
+    }
+  }
+
+  /**
+   * Google OAuth 2.0 HTTPS Callback -> exchanges code, signs in/up user, redirects back to Expo app
+   * GET /api/auth/google/callback?code=...&state=...
+   */
+  async googleAuthCallback(req, res) {
+    const jwtSecret = process.env.JWT_SECRET || 'unimart_default_jwt_secret';
+    let stateData = null;
+
+    try {
+      if (typeof req.query.state !== 'string') {
+        return res.status(400).send('Missing OAuth state.');
+      }
+      stateData = jwt.verify(req.query.state, jwtSecret);
+    } catch {
+      return res.status(400).send('Invalid or expired OAuth session. Please try again.');
+    }
+
+    const { redirectUri, role, providerType } = stateData || {};
+    if (!isAllowedAppRedirect(redirectUri)) {
+      return res.status(400).send('Invalid redirect target.');
+    }
+
+    if (req.query.error) {
+      return res.redirect(
+        appendQueryParams(redirectUri, { error: String(req.query.error) })
+      );
+    }
+
+    const code = typeof req.query.code === 'string' ? req.query.code : '';
+    if (!code) {
+      return res.redirect(
+        appendQueryParams(redirectUri, { error: 'Google did not return an authorization code.' })
+      );
+    }
+
+    try {
+      const clientId = process.env.GOOGLE_CLIENT_ID;
+      const clientSecret = process.env.GOOGLE_CLIENT_SECRET;
+      const callbackUrl = getGoogleCallbackUrl(req);
+      const oauthClient = new OAuth2Client(clientId, clientSecret, callbackUrl);
+
+      const { tokens } = await oauthClient.getToken(code);
+      if (!tokens?.id_token) {
+        throw new Error('Google did not return an ID token.');
+      }
+
+      const result = await authService.googleLogin({
+        idToken: tokens.id_token,
+        role: role || 'USER',
+        providerType: providerType || null,
+      });
+
+      return res.redirect(
+        appendQueryParams(redirectUri, {
+          token: result.token,
+          isNewUser: result.isNewUser ? '1' : '0',
+        })
+      );
+    } catch (error) {
+      return res.redirect(
+        appendQueryParams(redirectUri, {
+          error: error.message || 'Google Sign-In failed.',
+        })
+      );
     }
   }
 
