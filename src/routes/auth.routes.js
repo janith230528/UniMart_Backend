@@ -9,6 +9,8 @@ const router = Router();
 // Public routes
 router.post('/login', (req, res) => authController.login(req, res));
 router.post('/google', (req, res) => authController.googleLogin(req, res));
+router.get('/google/start', (req, res) => authController.googleAuthStart(req, res));
+router.get('/google/callback', (req, res) => authController.googleAuthCallback(req, res));
 router.post('/admin/login', (req, res) => authController.adminLogin(req, res));
 router.post('/send-verification-otp', (req, res) => authController.sendVerificationOtp(req, res));
 router.post('/register', (req, res) => authController.register(req, res));
